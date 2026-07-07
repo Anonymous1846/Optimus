@@ -221,6 +221,23 @@ export default function App() {
     await fetchGraph(startNode, targetNode, excludedNodes);
   };
 
+  // Trigger automated Nmap scan
+  const handleTriggerNmapScan = async (target: string, scanType: string) => {
+    const res = await fetch(`${API_BASE}/scan/nmap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target, scan_type: scanType })
+    });
+
+    if (!res.ok) {
+      const errData = await res.json();
+      throw new Error(errData.detail || 'Failed to trigger and parse automated Nmap scan.');
+    }
+
+    // Refresh graph after scan completes
+    await fetchGraph(startNode, targetNode, excludedNodes);
+  };
+
   // Fetch initial graph and DB status
   useEffect(() => {
     fetchDbStatus();
@@ -301,6 +318,7 @@ export default function App() {
         onSeedMockData={handleSeedMockData}
         onToggleRemediate={handleToggleRemediate}
         onUploadFile={handleUploadFile}
+        onTriggerNmapScan={handleTriggerNmapScan}
         loading={loading}
         onExportSarif={handleExportSarif}
         onLinkCrossDomain={handleLinkCrossDomain}

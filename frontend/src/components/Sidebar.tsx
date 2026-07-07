@@ -17,6 +17,7 @@ interface SidebarProps {
   onSeedMockData: () => void;
   onToggleRemediate: (id: string) => void;
   onUploadFile: (scanType: string, file: File) => Promise<void>;
+  onTriggerNmapScan: (target: string, scanType: string) => Promise<void>;
   loading: boolean;
   onExportSarif: () => void;
   onLinkCrossDomain: () => void;
@@ -38,6 +39,7 @@ export const Sidebar = ({
   onSeedMockData,
   onToggleRemediate,
   onUploadFile,
+  onTriggerNmapScan,
   loading,
   onExportSarif,
   onLinkCrossDomain,
@@ -47,6 +49,27 @@ export const Sidebar = ({
   const [file, setFile] = useState<File | null>(null);
   const [uploadMsg, setUploadMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [uploading, setUploading] = useState(false);
+
+  const [nmapTarget, setNmapTarget] = useState<string>('127.0.0.1');
+  const [nmapProfile, setNmapProfile] = useState<string>('fast');
+  const [nmapScanning, setNmapScanning] = useState(false);
+  const [nmapMsg, setNmapMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const handleNmapSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nmapTarget.trim()) return;
+
+    setNmapScanning(true);
+    setNmapMsg(null);
+    try {
+      await onTriggerNmapScan(nmapTarget, nmapProfile);
+      setNmapMsg({ type: 'success', text: `Successfully scanned target ${nmapTarget} and ingested results.` });
+    } catch (err: any) {
+      setNmapMsg({ type: 'error', text: err.message || 'Failed to execute Nmap scan.' });
+    } finally {
+      setNmapScanning(false);
+    }
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -207,6 +230,56 @@ export const Sidebar = ({
             }`}>
               <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
               <span>{uploadMsg.text}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Automated Nmap Scanner */}
+        <div className="space-y-3 bg-slate-900/40 p-4 rounded-xl border border-slate-800/60">
+          <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Automated Nmap Scanner</h2>
+          <form onSubmit={handleNmapSubmit} className="space-y-3">
+            <div>
+              <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1">Target Address / CIDR</label>
+              <input
+                type="text"
+                value={nmapTarget}
+                onChange={(e) => setNmapTarget(e.target.value)}
+                placeholder="e.g. 127.0.0.1 or 192.168.1.0/24"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-red-500/50 transition-colors"
+                disabled={nmapScanning}
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1">Scan Profile</label>
+              <select
+                value={nmapProfile}
+                onChange={(e) => setNmapProfile(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-red-500/50 transition-colors"
+                disabled={nmapScanning}
+              >
+                <option value="fast">Fast Scan (-F)</option>
+                <option value="default">Default Port Scan</option>
+                <option value="service">Service & Version Detection (-sV)</option>
+              </select>
+            </div>
+            
+            <button
+              type="submit"
+              disabled={!nmapTarget.trim() || nmapScanning}
+              className="w-full py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:hover:bg-slate-800 text-slate-100 text-xs font-semibold rounded-lg border border-slate-755 transition-colors"
+            >
+              {nmapScanning ? 'Running Scan (this may take a while)...' : 'Run Active Scan'}
+            </button>
+          </form>
+
+          {nmapMsg && (
+            <div className={`mt-2 p-2.5 rounded-lg border flex items-start gap-2 text-[10px] ${
+              nmapMsg.type === 'success' 
+                ? 'bg-emerald-950/40 border-emerald-900/60 text-emerald-400' 
+                : 'bg-red-950/40 border-red-900/60 text-red-400'
+            }`}>
+              <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+              <span>{nmapMsg.text}</span>
             </div>
           )}
         </div>

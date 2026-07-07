@@ -6,6 +6,8 @@ from pydantic import BaseModel
 import logging
 import uuid
 import re
+import asyncio
+import nmap
 
 from backend.db import store
 from backend import parsers
@@ -31,6 +33,107 @@ class RemediationRequest(BaseModel):
     excluded_edges: List[str] = []
     start_node: Optional[str] = None
     target_node: Optional[str] = None
+
+class NmapScanRequest(BaseModel):
+    target: str
+    scan_type: str = "fast"  # "fast", "default", "service"
+
+async def ingest_nmap_xml_data(content_str: str) -> int:
+    hosts = parsers.parse_nmap_xml(content_str)
+    for host in hosts:
+        host_node_id = f"host_{host['ip'].replace('.', '_')}"
+        store.add_node(host_node_id, "NetworkHost", {
+            "label": f"Host: {host['ip']}",
+            "domain": "NETWORK",
+            "severity": "LOW",
+            "description": f"Scanned host IP address: {host['ip']}"
+        })
+        
+        for port_data in host["ports"]:
+            port_node_id = f"port_{host_node_id}_{port_data['port']}"
+            port_label = f"Port {port_data['port']} ({port_data['service'] or 'unknown'})"
+            
+            # Estimate severity based on common risky ports
+            severity = "LOW"
+            if port_data["port"] in [21, 22, 23, 3389]:
+                severity = "MEDIUM"
+            
+            # Look for CVEs in the banner/product/version text
+            cve_id = None
+            banner_text = f"{port_data['product']} {port_data['version']}"
+            cve_match = re.search(r'(CVE-\d{4}-\d{4,7})', banner_text, re.IGNORECASE)
+            nvd_props = {}
+            if cve_match:
+                cve_id = cve_match.group(1).upper()
+                try:
+                    enriched = await enrich_cve(cve_id)
+                    if enriched:
+                        nvd_props = {
+                            "nvd_description": enriched.get("description", ""),
+                            "nvd_published": enriched.get("published_date", ""),
+                            "nvd_cwe_ids": enriched.get("cwe_ids", []),
+                        }
+                        cvss_score = enriched.get("cvss_v3")
+                        if cvss_score:
+                            port_data["cvss"] = cvss_score
+                            if cvss_score >= 9.0:
+                                severity = "CRITICAL"
+                            elif cvss_score >= 7.0:
+                                severity = "HIGH"
+                            elif cvss_score >= 4.0:
+                                severity = "MEDIUM"
+                except Exception as e:
+                    logger.error(f"Error enriching CVE {cve_id} for Nmap port {port_data['port']}: {e}")
+            
+            node_props = {
+                "label": port_label,
+                "domain": "NETWORK",
+                "severity": severity,
+                "description": f"Protocol: {port_data['protocol']}. Banner: {port_data['product']} {port_data['version']}",
+                "attck_tactic_id": port_data.get("attck_tactic_id"),
+                "attck_tactic_name": port_data.get("attck_tactic_name"),
+                "attck_tactic_phase": port_data.get("attck_tactic_phase"),
+            }
+            if cve_id:
+                node_props["cve_id"] = cve_id
+            if "cvss" in port_data:
+                node_props["cvss"] = port_data["cvss"]
+            node_props.update(nvd_props)
+            
+            store.add_node(port_node_id, "Port", node_props)
+            store.add_edge(host_node_id, port_node_id, "EXPOSES")
+    return len(hosts)
+
+def run_blocking_nmap(target: str, scan_args: str) -> str:
+    """Executes the Nmap scan using python-nmap and returns the raw XML output."""
+    nm = nmap.PortScanner()
+    nm.scan(hosts=target, arguments=scan_args)
+    return nm.get_nmap_last_output()
+
+@app.post("/api/scan/nmap")
+async def trigger_nmap_scan(req: NmapScanRequest):
+    try:
+        if req.scan_type == "fast":
+            scan_args = "-F"
+        elif req.scan_type == "service":
+            scan_args = "-sV"
+        else:
+            scan_args = ""
+            
+        logger.info(f"Starting programmatic Nmap scan on target: {req.target} with args: {scan_args}")
+        xml_output = await asyncio.to_thread(run_blocking_nmap, req.target, scan_args)
+        
+        if not xml_output:
+            raise HTTPException(status_code=550, detail="Nmap scan returned empty output.")
+            
+        num_hosts = await ingest_nmap_xml_data(xml_output)
+        return {
+            "status": "success",
+            "message": f"Successfully executed Nmap scan on {req.target}. Ingested {num_hosts} hosts."
+        }
+    except Exception as e:
+        logger.error(f"Automated Nmap scan failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Nmap Scan Error: {str(e)}")
 
 @app.get("/api/db-status")
 def get_db_status():
@@ -92,70 +195,8 @@ async def upload_file(
         
     try:
         if scan_type == "nmap":
-            hosts = parsers.parse_nmap_xml(content_str)
-            for host in hosts:
-                host_node_id = f"host_{host['ip'].replace('.', '_')}"
-                store.add_node(host_node_id, "NetworkHost", {
-                    "label": f"Host: {host['ip']}",
-                    "domain": "NETWORK",
-                    "severity": "LOW",
-                    "description": f"Scanned host IP address: {host['ip']}"
-                })
-                
-                for port_data in host["ports"]:
-                    port_node_id = f"port_{host_node_id}_{port_data['port']}"
-                    port_label = f"Port {port_data['port']} ({port_data['service'] or 'unknown'})"
-                    
-                    # Estimate severity based on common risky ports
-                    severity = "LOW"
-                    if port_data["port"] in [21, 22, 23, 3389]:
-                        severity = "MEDIUM"
-                    
-                    # Look for CVEs in the banner/product/version text
-                    cve_id = None
-                    banner_text = f"{port_data['product']} {port_data['version']}"
-                    cve_match = re.search(r'(CVE-\d{4}-\d{4,7})', banner_text, re.IGNORECASE)
-                    nvd_props = {}
-                    if cve_match:
-                        cve_id = cve_match.group(1).upper()
-                        try:
-                            enriched = await enrich_cve(cve_id)
-                            if enriched:
-                                nvd_props = {
-                                    "nvd_description": enriched.get("description", ""),
-                                    "nvd_published": enriched.get("published_date", ""),
-                                    "nvd_cwe_ids": enriched.get("cwe_ids", []),
-                                }
-                                cvss_score = enriched.get("cvss_v3")
-                                if cvss_score:
-                                    port_data["cvss"] = cvss_score
-                                    if cvss_score >= 9.0:
-                                        severity = "CRITICAL"
-                                    elif cvss_score >= 7.0:
-                                        severity = "HIGH"
-                                    elif cvss_score >= 4.0:
-                                        severity = "MEDIUM"
-                        except Exception as e:
-                            logger.error(f"Error enriching CVE {cve_id} for Nmap port {port_data['port']}: {e}")
-                    
-                    node_props = {
-                        "label": port_label,
-                        "domain": "NETWORK",
-                        "severity": severity,
-                        "description": f"Protocol: {port_data['protocol']}. Banner: {port_data['product']} {port_data['version']}",
-                        "attck_tactic_id": port_data.get("attck_tactic_id"),
-                        "attck_tactic_name": port_data.get("attck_tactic_name"),
-                        "attck_tactic_phase": port_data.get("attck_tactic_phase"),
-                    }
-                    if cve_id:
-                        node_props["cve_id"] = cve_id
-                    if "cvss" in port_data:
-                        node_props["cvss"] = port_data["cvss"]
-                    node_props.update(nvd_props)
-                    
-                    store.add_node(port_node_id, "Port", node_props)
-                    store.add_edge(host_node_id, port_node_id, "EXPOSES")
-            return {"status": "success", "message": f"Successfully parsed Nmap scan. Loaded {len(hosts)} hosts."}
+            num_hosts = await ingest_nmap_xml_data(content_str)
+            return {"status": "success", "message": f"Successfully parsed Nmap scan. Loaded {num_hosts} hosts."}
             
         elif scan_type == "nessus":
             vulns = parsers.parse_nessus_xml(content_str)

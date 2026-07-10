@@ -67,6 +67,21 @@ class GraphStore:
         properties.setdefault("domain", "NETWORK")
         properties.setdefault("severity", "LOW")
 
+        # Deduplicate Endpoint nodes by path and method
+        if label == "Endpoint" and "path" in properties:
+            target_path = properties["path"]
+            target_method = properties.get("method")
+            for existing_id, existing_node in self.mem_nodes.items():
+                if existing_node["label"] == "Endpoint":
+                    existing_props = existing_node["properties"]
+                    if existing_props.get("path") == target_path:
+                        if not target_method or not existing_props.get("method") or target_method == existing_props.get("method"):
+                            node_id = existing_id
+                            merged_props = existing_props.copy()
+                            merged_props.update(properties)
+                            properties = merged_props
+                            break
+
         # Sanitize: remove None values so they don't pollute Neo4j
         properties = {k: v for k, v in properties.items() if v is not None}
 
@@ -212,6 +227,90 @@ class GraphStore:
                             except Exception as e:
                                 logger.error(f"Neo4j auto-link failed: {e}")
 
+        # 1. Authorization Boundary Mapping
+        auth_node_id = None
+        for node_id, node in self.mem_nodes.items():
+            if node["label"] == "Endpoint":
+                path = node["properties"].get("path", "").lower()
+                label_lower = node["properties"].get("label", "").lower()
+                if "auth" in path or "login" in path or "auth" in label_lower or "login" in label_lower:
+                    auth_node_id = node_id
+                    break
+
+        if auth_node_id:
+            for node_id, node in self.mem_nodes.items():
+                if node["label"] == "Endpoint" and node_id != auth_node_id:
+                    if node["properties"].get("auth_required", False):
+                        rel = "GRANTS_ACCESS_TO"
+                        edge_id = f"{auth_node_id}->{node_id}:{rel}"
+                        if edge_id not in self.mem_edges:
+                            self.mem_edges[edge_id] = {
+                                "id": edge_id,
+                                "source": auth_node_id,
+                                "target": node_id,
+                                "type": rel,
+                                "properties": {"auto_linked": True}
+                            }
+                            new_edges += 1
+                            logger.info(f"Auto-linked auth path: {auth_node_id} -[{rel}]-> {node_id}")
+                            
+                            if self.use_neo4j:
+                                try:
+                                    query = (
+                                        f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}) "
+                                        f"MERGE (a)-[r:{rel}]->(b) "
+                                        "SET r.auto_linked = true"
+                                    )
+                                    with self.driver.session() as session:
+                                        session.run(query, from_id=auth_node_id, to_id=node_id)
+                                except Exception as e:
+                                    logger.error(f"Neo4j auth auto-link failed: {e}")
+
+        # 2. Downstream Cloud Asset & Database Flow Mapping (Keyword-Based)
+        for ep_id, ep_node in self.mem_nodes.items():
+            if ep_node["label"] != "Endpoint":
+                continue
+            ep_desc = ep_node["properties"].get("description", "").lower()
+            ep_label = ep_node["properties"].get("label", "").lower()
+            ep_text = f"{ep_desc} {ep_label}"
+            
+            for asset_id, asset_node in self.mem_nodes.items():
+                if asset_node["label"] not in ("CloudAsset", "IAMRole", "NetworkHost"):
+                    continue
+                asset_label = asset_node["properties"].get("label", "").lower()
+                asset_desc = asset_node["properties"].get("description", "").lower()
+                asset_text = f"{asset_label} {asset_desc}"
+                
+                # Check for keyword match
+                keywords = ["invoice", "payment", "user", "auth", "s3", "db", "database", "active directory", "dc1"]
+                for kw in keywords:
+                    if kw in ep_text and kw in asset_text:
+                        rel = "INTERACTS_WITH"
+                        edge_id = f"{ep_id}->{asset_id}:{rel}"
+                        if edge_id not in self.mem_edges:
+                            self.mem_edges[edge_id] = {
+                                "id": edge_id,
+                                "source": ep_id,
+                                "target": asset_id,
+                                "type": rel,
+                                "properties": {"auto_linked": True}
+                            }
+                            new_edges += 1
+                            logger.info(f"Auto-linked web to cloud: {ep_id} -[{rel}]-> {asset_id} (keyword: {kw})")
+                            
+                            if self.use_neo4j:
+                                try:
+                                    query = (
+                                        f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}) "
+                                        f"MERGE (a)-[r:{rel}]->(b) "
+                                        "SET r.auto_linked = true"
+                                    )
+                                    with self.driver.session() as session:
+                                        session.run(query, from_id=ep_id, to_id=asset_id)
+                                except Exception as e:
+                                    logger.error(f"Neo4j asset auto-link failed: {e}")
+                            break
+
         return new_edges
 
     # ─────────────────────────────────────────────
@@ -328,6 +427,18 @@ class GraphStore:
                 else:
                     pos = {"x": x_coord, "y": y_coord}
 
+                is_openapi = node["properties"].get("openapi_declared", False)
+                is_scanned = node["properties"].get("scanned", False)
+                if not is_scanned and node["label"] == "Endpoint":
+                    is_scanned = any(
+                        e["source"] == node["id"] or e["target"] == node["id"]
+                        for e in edges_data
+                        if e["type"] in ("EXPOSES", "SCAN_DETECTED", "VULNERABLE_TO")
+                    )
+                shadow_api = is_scanned and not is_openapi if node["label"] == "Endpoint" else False
+                zombie_api = is_openapi and not is_scanned if node["label"] == "Endpoint" else False
+                auth_required = node["properties"].get("auth_required", False)
+
                 react_nodes.append({
                     "id": node["id"],
                     "type": "securityNode",
@@ -344,6 +455,11 @@ class GraphStore:
                         "arn": node["properties"].get("arn"),
                         "path": node["properties"].get("path"),
                         "method": node["properties"].get("method"),
+                        "openapi_declared": is_openapi,
+                        "scanned": is_scanned,
+                        "shadow_api": shadow_api,
+                        "zombie_api": zombie_api,
+                        "auth_required": auth_required,
                         # ── NEW: MITRE ATT&CK fields ──
                         "attck_tactic_id": node["properties"].get("attck_tactic_id"),
                         "attck_tactic_name": node["properties"].get("attck_tactic_name"),

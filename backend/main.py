@@ -255,7 +255,8 @@ async def upload_file(
                     "domain": "WEB_API",
                     "severity": "LOW",
                     "path": issue["path"],
-                    "description": f"Web API Endpoint hosted at {issue['host_name']}"
+                    "description": f"Web API Endpoint hosted at {issue['host_name']}",
+                    "scanned": True
                 })
                 
                 vuln_id = f"burpvuln_{uuid.uuid4().hex[:8]}"
@@ -272,6 +273,24 @@ async def upload_file(
                 
                 store.add_edge(endpoint_id, vuln_id, "EXPOSES")
             return {"status": "success", "message": f"Successfully parsed Burp Suite scan. Loaded {len(issues)} web issues."}
+            
+        elif scan_type == "openapi":
+            endpoints = parsers.parse_openapi(content_str)
+            for ep in endpoints:
+                path_slug = ep["path"].replace("/", "_")
+                endpoint_id = f"ep_web_{path_slug}"
+                
+                store.add_node(endpoint_id, "Endpoint", {
+                    "label": ep["path"],
+                    "domain": "WEB_API",
+                    "severity": "LOW",
+                    "path": ep["path"],
+                    "method": ep["method"],
+                    "description": ep["description"] or ep["summary"] or f"API Endpoint: {ep['method']} {ep['path']}",
+                    "auth_required": ep["auth_required"],
+                    "openapi_declared": True
+                })
+            return {"status": "success", "message": f"Successfully parsed OpenAPI schema. Ingested {len(endpoints)} declared endpoints."}
             
         elif scan_type == "semgrep":
             vulns = parsers.parse_semgrep_sarif(content_str)
@@ -526,6 +545,178 @@ def export_sarif():
     except Exception as e:
         logger.error(f"SARIF export failed: {e}")
         raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}")
+
+class JwtCheckRequest(BaseModel):
+    token: str
+
+@app.get("/api/active-check/headers")
+async def check_security_headers(url: str = Query(..., description="Target URL to check security headers")):
+    import httpx
+    if not url.startswith("http://") and not url.startswith("https://"):
+        url = "http://" + url
+        
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(url, follow_redirects=True)
+            headers = response.headers
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to reach URL {url}: {str(e)}")
+        
+    findings = []
+    risk = "LOW"
+    
+    cors_origin = headers.get("access-control-allow-origin")
+    cors_creds = headers.get("access-control-allow-credentials")
+    if cors_origin == "*" and cors_creds == "true":
+        findings.append({
+            "header": "Access-Control-Allow-Origin",
+            "status": "Vulnerable",
+            "risk": "HIGH",
+            "description": "Wildcard CORS origin combined with credentials allows unauthorized cross-origin requests.",
+            "remediation": "Restrict Access-Control-Allow-Origin to specific trusted origins instead of wildcard '*' when credentials are enabled."
+        })
+        risk = "HIGH"
+    
+    sec_headers = {
+        "Content-Security-Policy": ("Medium/High", "Protects against XSS, clickjacking, and data injection attacks.", "Implement a robust Content-Security-Policy header outlining trusted sources."),
+        "Strict-Transport-Security": ("Medium", "Enforces HTTPS connections.", "Add the 'Strict-Transport-Security: max-age=31536000; includeSubDomains' header."),
+        "X-Content-Type-Options": ("Low", "Prevents MIME-type sniffing.", "Add the 'X-Content-Type-Options: nosniff' header."),
+        "X-Frame-Options": ("Medium", "Protects against Clickjacking attacks.", "Add the 'X-Frame-Options: SAMEORIGIN' or 'DENY' header, or use CSP frame-ancestors."),
+        "Referrer-Policy": ("Low", "Controls how much referrer information is shared.", "Add the 'Referrer-Policy: strict-origin-when-cross-origin' header.")
+    }
+    
+    for name, (level, desc, rem) in sec_headers.items():
+        if name.lower() not in [k.lower() for k in headers.keys()]:
+            findings.append({
+                "header": name,
+                "status": "Missing",
+                "risk": level.split("/")[-1].upper(),
+                "description": desc,
+                "remediation": rem
+            })
+            if risk != "HIGH" and "HIGH" in level.upper():
+                risk = "HIGH"
+            elif risk == "LOW" and "MEDIUM" in level.upper():
+                risk = "MEDIUM"
+                
+    return {
+        "url": url,
+        "status_code": response.status_code,
+        "risk_level": risk,
+        "findings": findings,
+        "headers_present": list(headers.keys())
+    }
+
+@app.post("/api/active-check/jwt")
+def check_jwt(req: JwtCheckRequest):
+    token = req.token.strip()
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise HTTPException(status_code=400, detail="Invalid JWT token structure. A JWT must consist of three parts separated by dots.")
+        
+    import base64
+    import json
+    
+    def safe_b64decode(s: str) -> dict:
+        try:
+            s = s.replace("-", "+").replace("_", "/")
+            padded = s + "=" * (4 - len(s) % 4)
+            decoded = base64.b64decode(padded)
+            return json.loads(decoded.decode("utf-8"))
+        except Exception as e:
+            raise ValueError(f"Failed to decode segment: {str(e)}")
+            
+    try:
+        header = safe_b64decode(parts[0])
+        payload = safe_b64decode(parts[1])
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to parse JWT payload/header: {str(e)}")
+        
+    findings = []
+    risk = "LOW"
+    
+    alg = str(header.get("alg", "")).lower()
+    if alg == "none":
+        findings.append({
+            "test": "Algorithm Check",
+            "status": "Vulnerable",
+            "risk": "CRITICAL",
+            "description": "The token uses 'none' algorithm. This allows an attacker to forge tokens by removing the signature and changing the payload.",
+            "remediation": "Configure your JWT library to reject tokens using the 'none' algorithm and enforce signature verification."
+        })
+        risk = "CRITICAL"
+        
+    if alg.startswith("hs"):
+        findings.append({
+            "test": "Signature Algorithm",
+            "status": "Warning",
+            "risk": "MEDIUM",
+            "description": "Symmetric HS256/HS384/HS512 algorithm is used. The signature is signed with a shared secret, which is vulnerable to brute-force attacks if weak.",
+            "remediation": "Ensure the shared secret is at least 256 bits long and cryptographically random, or migrate to asymmetric RS256/ES256."
+        })
+        if risk not in ("CRITICAL", "HIGH"):
+            risk = "MEDIUM"
+            
+    exp = payload.get("exp")
+    if exp is None:
+        findings.append({
+            "test": "Expiration (exp) Claim",
+            "status": "Vulnerable",
+            "risk": "HIGH",
+            "description": "The token does not have an expiration ('exp') claim. Once issued, this token will remain valid forever if not manually blacklisted.",
+            "remediation": "Always include an 'exp' claim in JWT payloads and set short lifespans (e.g., 15 minutes to 1 hour)."
+        })
+        if risk != "CRITICAL":
+            risk = "HIGH"
+    else:
+        import time
+        now = time.time()
+        try:
+            exp_val = float(exp)
+            if exp_val < now:
+                findings.append({
+                    "test": "Token Status",
+                    "status": "Expired",
+                    "risk": "INFO",
+                    "description": f"The token has already expired at timestamp {exp_val}.",
+                    "remediation": "Renew the token via auth flow."
+                })
+            elif exp_val - now > 31536000:
+                findings.append({
+                    "test": "Token Lifetime",
+                    "status": "Warning",
+                    "risk": "MEDIUM",
+                    "description": "The token has an excessively long lifespan (over 1 year), increasing the window of exploit if compromised.",
+                    "remediation": "Reduce the JWT expiration time. Implement refresh tokens for long-lived sessions."
+                })
+                if risk not in ("CRITICAL", "HIGH"):
+                    risk = "MEDIUM"
+        except Exception:
+            pass
+            
+    sensitive_keys = ["password", "pwd", "pass", "secret", "private_key", "ssn", "credit_card", "cc"]
+    leaked_keys = []
+    for key in payload.keys():
+        if any(sk in key.lower() for sk in sensitive_keys):
+            leaked_keys.append(key)
+            
+    if leaked_keys:
+        findings.append({
+            "test": "Sensitive Claims Leakage",
+            "status": "Vulnerable",
+            "risk": "HIGH",
+            "description": f"Sensitive keys detected in JWT payload: {', '.join(leaked_keys)}. JWT payloads are base64-encoded and fully visible to the client.",
+            "remediation": "Remove passwords, secrets, or personally identifiable information (PII) from JWT payloads. Store references/session IDs instead."
+        })
+        if risk != "CRITICAL":
+            risk = "HIGH"
+            
+    return {
+        "header": header,
+        "payload": payload,
+        "risk_level": risk,
+        "findings": findings
+    }
 
 if __name__ == "__main__":
     import uvicorn

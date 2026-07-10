@@ -363,6 +363,53 @@ def parse_bloodhound_json(bh_content: str):
     return elements
 
 
+def parse_openapi(content_str: str):
+    """
+    Parses OpenAPI Spec (JSON or YAML) and returns a list of endpoints.
+    """
+    import yaml
+    try:
+        data = json.loads(content_str)
+    except Exception:
+        try:
+            data = yaml.safe_load(content_str)
+        except Exception as e:
+            raise ValueError(f"Invalid OpenAPI JSON/YAML: {e}")
+
+    if not isinstance(data, dict) or "paths" not in data:
+        raise ValueError("Invalid OpenAPI format: 'paths' root element missing")
+
+    endpoints = []
+    global_security = data.get("security", [])
+    
+    for path, path_item in data.get("paths", {}).items():
+        if not isinstance(path_item, dict):
+            continue
+        for method, op in path_item.items():
+            if method.lower() not in ("get", "post", "put", "delete", "patch", "options", "head"):
+                continue
+            
+            summary = op.get("summary", "")
+            description = op.get("description", "")
+            
+            op_security = op.get("security", None)
+            auth_required = False
+            if op_security is not None:
+                auth_required = len(op_security) > 0
+            else:
+                auth_required = len(global_security) > 0
+
+            endpoints.append({
+                "path": path,
+                "method": method.upper(),
+                "summary": summary,
+                "description": description,
+                "auth_required": auth_required
+            })
+            
+    return endpoints
+
+
 # ─────────────────────────────────────────────
 # Helpers
 # ─────────────────────────────────────────────

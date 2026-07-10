@@ -107,8 +107,28 @@ export const CustomSecurityNode = memo(({ id, data }: CustomNodeProps) => {
       </div>
 
       {/* Contextual Info */}
-      {(data.owasp_id || data.cve_id || data.path || data.attck_tactic_id) && (
+      {(data.owasp_id || data.cve_id || data.path || data.attck_tactic_id || data.shadow_api || data.zombie_api || data.openapi_declared || data.auth_required) && (
         <div className="mt-2.5 pt-2 border-t border-slate-800/50 flex flex-wrap gap-1.5">
+          {data.shadow_api && (
+            <span className="text-[9px] bg-amber-950/80 border border-amber-500/50 text-amber-300 px-2 py-0.5 rounded font-mono font-bold uppercase" title="Undocumented endpoint active in scan results.">
+              ⚠️ SHADOW API
+            </span>
+          )}
+          {data.zombie_api && (
+            <span className="text-[9px] bg-slate-900/80 border border-slate-700/50 text-slate-400 px-2 py-0.5 rounded font-mono font-bold uppercase" title="Declared in OpenAPI spec but never hit in scanned results.">
+              🧟 ZOMBIE API
+            </span>
+          )}
+          {data.openapi_declared && !data.zombie_api && (
+            <span className="text-[9px] bg-blue-950/80 border border-blue-900/50 text-blue-400 px-2 py-0.5 rounded font-mono font-semibold" title="Declared in OpenAPI Spec.">
+              📄 OpenAPI
+            </span>
+          )}
+          {data.auth_required && (
+            <span className="text-[9px] bg-emerald-950/80 border border-emerald-900/50 text-emerald-400 px-2 py-0.5 rounded font-mono font-semibold" title="Endpoint requires authentication credentials.">
+              🔒 Auth
+            </span>
+          )}
           {data.owasp_id && (
             <span className="text-[9px] bg-red-950/50 border border-red-900/50 text-red-400 px-2 py-0.5 rounded font-mono">
               {data.owasp_id}

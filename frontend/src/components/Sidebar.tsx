@@ -17,6 +17,7 @@ interface SidebarProps {
   onSeedMockData: () => void;
   onToggleRemediate: (id: string) => void;
   onUploadFile: (scanType: string, file: File) => Promise<void>;
+  onTriggerNmapScan: (target: string, scanType: string) => Promise<void>;
   loading: boolean;
   onExportSarif: () => void;
   onLinkCrossDomain: () => void;
@@ -38,6 +39,7 @@ export const Sidebar = ({
   onSeedMockData,
   onToggleRemediate,
   onUploadFile,
+  onTriggerNmapScan,
   loading,
   onExportSarif,
   onLinkCrossDomain,
@@ -47,6 +49,85 @@ export const Sidebar = ({
   const [file, setFile] = useState<File | null>(null);
   const [uploadMsg, setUploadMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [uploading, setUploading] = useState(false);
+
+  const [nmapTarget, setNmapTarget] = useState<string>('127.0.0.1');
+  const [nmapProfile, setNmapProfile] = useState<string>('fast');
+  const [nmapScanning, setNmapScanning] = useState(false);
+  const [nmapMsg, setNmapMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Active Security Tools States
+  const [activeTool, setActiveTool] = useState<'headers' | 'jwt'>('headers');
+  const [headerUrl, setHeaderUrl] = useState<string>('');
+  const [headerChecking, setHeaderChecking] = useState<boolean>(false);
+  const [headerResult, setHeaderResult] = useState<any>(null);
+  const [headerError, setHeaderError] = useState<string | null>(null);
+
+  const [jwtInput, setJwtInput] = useState<string>('');
+  const [jwtAnalyzing, setJwtAnalyzing] = useState<boolean>(false);
+  const [jwtResult, setJwtResult] = useState<any>(null);
+  const [jwtError, setJwtError] = useState<string | null>(null);
+
+  const handleHeaderCheck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!headerUrl.trim()) return;
+    setHeaderChecking(true);
+    setHeaderError(null);
+    setHeaderResult(null);
+    try {
+      const res = await fetch(`http://localhost:8000/api/active-check/headers?url=${encodeURIComponent(headerUrl)}`);
+      if (!res.ok) {
+        const errData = await res.json();
+        throw new Error(errData.detail || 'Failed to check security headers.');
+      }
+      const data = await res.json();
+      setHeaderResult(data);
+    } catch (err: any) {
+      setHeaderError(err.message || 'Error executing headers audit.');
+    } finally {
+      setHeaderChecking(false);
+    }
+  };
+
+  const handleJwtAnalyze = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!jwtInput.trim()) return;
+    setJwtAnalyzing(true);
+    setJwtError(null);
+    setJwtResult(null);
+    try {
+      const res = await fetch(`http://localhost:8000/api/active-check/jwt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: jwtInput })
+      });
+      if (!res.ok) {
+        const errData = await res.json();
+        throw new Error(errData.detail || 'Failed to analyze JWT.');
+      }
+      const data = await res.json();
+      setJwtResult(data);
+    } catch (err: any) {
+      setJwtError(err.message || 'Error analyzing token.');
+    } finally {
+      setJwtAnalyzing(false);
+    }
+  };
+
+  const handleNmapSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nmapTarget.trim()) return;
+
+    setNmapScanning(true);
+    setNmapMsg(null);
+    try {
+      await onTriggerNmapScan(nmapTarget, nmapProfile);
+      setNmapMsg({ type: 'success', text: `Successfully scanned target ${nmapTarget} and ingested results.` });
+    } catch (err: any) {
+      setNmapMsg({ type: 'error', text: err.message || 'Failed to execute Nmap scan.' });
+    } finally {
+      setNmapScanning(false);
+    }
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -174,6 +255,7 @@ export const Sidebar = ({
                 <option value="burp">Burp Suite (.xml)</option>
                 <option value="semgrep">Semgrep (.sarif)</option>
                 <option value="bloodhound">BloodHound (.json)</option>
+                <option value="openapi">OpenAPI Spec (.json/.yaml)</option>
               </select>
             </div>
             
@@ -182,7 +264,7 @@ export const Sidebar = ({
                 type="file"
                 onChange={handleFileChange}
                 className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                accept=".xml,.json,.sarif"
+                accept=".xml,.json,.sarif,.yaml,.yml"
               />
               <Upload className="w-5 h-5 mx-auto text-slate-500 mb-1" />
               <span className="text-[11px] text-slate-400 block truncate">
@@ -208,6 +290,219 @@ export const Sidebar = ({
               <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
               <span>{uploadMsg.text}</span>
             </div>
+          )}
+        </div>
+
+        {/* Automated Nmap Scanner */}
+        <div className="space-y-3 bg-slate-900/40 p-4 rounded-xl border border-slate-800/60">
+          <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Automated Nmap Scanner</h2>
+          <form onSubmit={handleNmapSubmit} className="space-y-3">
+            <div>
+              <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1">Target Address / CIDR</label>
+              <input
+                type="text"
+                value={nmapTarget}
+                onChange={(e) => setNmapTarget(e.target.value)}
+                placeholder="e.g. 127.0.0.1 or 192.168.1.0/24"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-red-500/50 transition-colors"
+                disabled={nmapScanning}
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1">Scan Profile</label>
+              <select
+                value={nmapProfile}
+                onChange={(e) => setNmapProfile(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-red-500/50 transition-colors"
+                disabled={nmapScanning}
+              >
+                <option value="fast">Fast Scan (-F)</option>
+                <option value="default">Default Port Scan</option>
+                <option value="service">Service & Version Detection (-sV)</option>
+              </select>
+            </div>
+            
+            <button
+              type="submit"
+              disabled={!nmapTarget.trim() || nmapScanning}
+              className="w-full py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:hover:bg-slate-800 text-slate-100 text-xs font-semibold rounded-lg border border-slate-755 transition-colors"
+            >
+              {nmapScanning ? 'Running Scan (this may take a while)...' : 'Run Active Scan'}
+            </button>
+          </form>
+
+          {nmapMsg && (
+            <div className={`mt-2 p-2.5 rounded-lg border flex items-start gap-2 text-[10px] ${
+              nmapMsg.type === 'success' 
+                ? 'bg-emerald-950/40 border-emerald-900/60 text-emerald-400' 
+                : 'bg-red-950/40 border-red-900/60 text-red-400'
+            }`}>
+              <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+              <span>{nmapMsg.text}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Active Security Tools */}
+        <div className="space-y-3 bg-slate-900/40 p-4 rounded-xl border border-slate-800/60">
+          <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Active Security Tools</h2>
+          
+          <div className="flex bg-slate-950 p-1 rounded-lg border border-slate-900/80">
+            <button
+              type="button"
+              onClick={() => setActiveTool('headers')}
+              className={`flex-1 py-1.5 text-[10px] font-semibold rounded-md transition-all ${
+                activeTool === 'headers' ? 'bg-slate-800 text-slate-100' : 'text-slate-500 hover:text-slate-305'
+              }`}
+            >
+              Header Audit
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTool('jwt')}
+              className={`flex-1 py-1.5 text-[10px] font-semibold rounded-md transition-all ${
+                activeTool === 'jwt' ? 'bg-slate-800 text-slate-100' : 'text-slate-500 hover:text-slate-305'
+              }`}
+            >
+              JWT Analyzer
+            </button>
+          </div>
+
+          {activeTool === 'headers' ? (
+            <form onSubmit={handleHeaderCheck} className="space-y-3">
+              <div>
+                <label className="block text-[9px] font-semibold text-slate-500 uppercase tracking-wider mb-1">Target Endpoint URL</label>
+                <input
+                  type="text"
+                  value={headerUrl}
+                  onChange={(e) => setHeaderUrl(e.target.value)}
+                  placeholder="e.g. http://localhost:8000/api/db-status"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-red-500/50"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!headerUrl.trim() || headerChecking}
+                className="w-full py-2 bg-slate-850 hover:bg-slate-700 disabled:opacity-40 disabled:hover:bg-slate-850 text-slate-100 text-xs font-semibold rounded-lg border border-slate-750 transition-colors"
+              >
+                {headerChecking ? 'Auditing Headers...' : 'Run Audit'}
+              </button>
+              
+              {headerError && (
+                <div className="p-2.5 rounded-lg bg-red-950/40 border border-red-900/60 text-red-400 text-[10px]">
+                  {headerError}
+                </div>
+              )}
+
+              {headerResult && (
+                <div className="space-y-2 text-[10px] bg-slate-950/80 p-3 rounded-lg border border-slate-900 max-h-[220px] overflow-y-auto">
+                  <div className="flex justify-between items-center pb-1.5 border-b border-slate-900">
+                    <span className="font-semibold text-slate-300">Status: {headerResult.status_code}</span>
+                    <span className={`px-1.5 py-0.5 rounded text-[8px] font-bold ${
+                      headerResult.risk_level === 'HIGH' ? 'bg-red-500/20 border border-red-500/40 text-red-400' :
+                      headerResult.risk_level === 'MEDIUM' ? 'bg-yellow-500/20 border border-yellow-500/40 text-yellow-400' :
+                      'bg-emerald-500/20 border border-emerald-500/40 text-emerald-400'
+                    }`}>
+                      {headerResult.risk_level} RISK
+                    </span>
+                  </div>
+                  <div className="space-y-1.5 pt-1.5">
+                    {headerResult.findings.map((f: any, idx: number) => (
+                      <div key={idx} className="border-b border-slate-900/40 pb-1.5 last:border-0 last:pb-0">
+                        <div className="flex justify-between items-center text-[9px] font-bold text-slate-200">
+                          <span>{f.header}</span>
+                          <span className={f.status === 'Vulnerable' ? 'text-red-400' : 'text-amber-400'}>
+                            {f.status}
+                          </span>
+                        </div>
+                        <p className="text-slate-400 mt-0.5 leading-normal text-[9px]">{f.description}</p>
+                        <p className="text-[8px] text-emerald-400/90 mt-1 leading-normal font-sans">
+                          <span className="font-bold uppercase tracking-wider text-[7px] text-slate-500">Fix: </span>
+                          {f.remediation}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </form>
+          ) : (
+            <form onSubmit={handleJwtAnalyze} className="space-y-3">
+              <div>
+                <label className="block text-[9px] font-semibold text-slate-500 uppercase tracking-wider mb-1">Raw JWT Token</label>
+                <textarea
+                  value={jwtInput}
+                  onChange={(e) => setJwtInput(e.target.value)}
+                  placeholder="Paste JWT string..."
+                  rows={3}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-red-500/50 resize-none font-mono"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!jwtInput.trim() || jwtAnalyzing}
+                className="w-full py-2 bg-slate-850 hover:bg-slate-700 disabled:opacity-40 disabled:hover:bg-slate-850 text-slate-100 text-xs font-semibold rounded-lg border border-slate-750 transition-colors"
+              >
+                {jwtAnalyzing ? 'Analyzing JWT...' : 'Analyze Token'}
+              </button>
+              
+              {jwtError && (
+                <div className="p-2.5 rounded-lg bg-red-950/40 border border-red-900/60 text-red-400 text-[10px]">
+                  {jwtError}
+                </div>
+              )}
+
+              {jwtResult && (
+                <div className="space-y-2.5 text-[10px] bg-slate-950/80 p-3 rounded-lg border border-slate-900 max-h-[220px] overflow-y-auto">
+                  <div className="flex justify-between items-center pb-1.5 border-b border-slate-900">
+                    <span className="font-semibold text-slate-300">Audited Details</span>
+                    <span className={`px-1.5 py-0.5 rounded text-[8px] font-bold ${
+                      jwtResult.risk_level === 'CRITICAL' ? 'bg-red-650 text-white font-bold' :
+                      jwtResult.risk_level === 'HIGH' ? 'bg-red-500/20 border border-red-500/40 text-red-400' :
+                      jwtResult.risk_level === 'MEDIUM' ? 'bg-yellow-500/20 border border-yellow-500/40 text-yellow-400' :
+                      'bg-emerald-500/20 border border-emerald-500/40 text-emerald-400'
+                    }`}>
+                      {jwtResult.risk_level}
+                    </span>
+                  </div>
+                  
+                  {jwtResult.findings.length > 0 && (
+                    <div className="space-y-1.5 pt-1 border-b border-slate-900 pb-2">
+                      <span className="text-[8px] font-bold text-slate-550 uppercase tracking-wider block">Audit Findings</span>
+                      {jwtResult.findings.map((f: any, idx: number) => (
+                        <div key={idx} className="bg-slate-900/50 p-2 rounded border border-slate-900">
+                          <div className="flex justify-between items-center font-bold text-slate-200">
+                            <span>{f.test}</span>
+                            <span className={f.risk === 'CRITICAL' || f.risk === 'HIGH' ? 'text-red-450' : 'text-yellow-400'}>
+                              {f.risk}
+                            </span>
+                          </div>
+                          <p className="text-slate-400 text-[9px] mt-0.5 leading-normal">{f.description}</p>
+                          <p className="text-[8px] text-emerald-400/90 mt-1 leading-normal font-sans">
+                            <span className="font-bold text-slate-500 uppercase tracking-wider text-[7px]">Fix: </span>
+                            {f.remediation}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 pt-1">
+                    <span className="text-[8px] font-bold text-slate-550 uppercase tracking-wider block">Decoded Payload</span>
+                    <pre className="p-2 bg-black/60 text-slate-300 rounded font-mono text-[9px] overflow-x-auto">
+                      {JSON.stringify(jwtResult.payload, null, 2)}
+                    </pre>
+                  </div>
+                  
+                  <div className="space-y-1.5 pt-1">
+                    <span className="text-[8px] font-bold text-slate-550 uppercase tracking-wider block">Decoded Header</span>
+                    <pre className="p-2 bg-black/60 text-slate-300 rounded font-mono text-[9px] overflow-x-auto">
+                      {JSON.stringify(jwtResult.header, null, 2)}
+                    </pre>
+                  </div>
+                </div>
+              )}
+            </form>
           )}
         </div>
 

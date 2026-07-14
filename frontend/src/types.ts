@@ -16,6 +16,11 @@ export interface NodeData {
   nvd_description?: string;
   nvd_published?: string;
   nvd_cwe_ids?: string[] | string;
+  openapi_declared?: boolean;
+  scanned?: boolean;
+  shadow_api?: boolean;
+  zombie_api?: boolean;
+  auth_required?: boolean;
 }
 
 export interface EdgeData {

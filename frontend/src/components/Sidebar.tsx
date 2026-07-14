@@ -1,6 +1,18 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Upload, Trash2, Database, AlertCircle, Play, CheckCircle2, ShieldAlert } from 'lucide-react';
 import type { RemediationPriority } from '../types';
+
+const ALLOWED_EXTENSIONS: Record<string, string[]> = {
+  nmap: ['.xml'],
+  nessus: ['.nessus', '.xml'],
+  burp: ['.xml'],
+  semgrep: ['.sarif', '.json'],
+  bloodhound: ['.json'],
+  openapi: ['.json', '.yaml', '.yml']
+};
+const MAX_FILE_SIZE_MB = 10;
+const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
+
 
 interface SidebarProps {
   dbStatus: { connected: boolean; type: string };
@@ -131,7 +143,32 @@ export const Sidebar = ({
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
-      setFile(e.target.files[0]);
+      const selectedFile = e.target.files[0];
+      const filename = selectedFile.name.toLowerCase();
+      const allowed = ALLOWED_EXTENSIONS[scanType] || [];
+      const hasValidExtension = allowed.some(ext => filename.endsWith(ext));
+
+      if (!hasValidExtension) {
+        setUploadMsg({
+          type: 'error',
+          text: `Invalid file extension. Expected one of: ${allowed.join(', ')}`
+        });
+        setFile(null);
+        e.target.value = '';
+        return;
+      }
+
+      if (selectedFile.size > MAX_FILE_SIZE_BYTES) {
+        setUploadMsg({
+          type: 'error',
+          text: `File exceeds maximum size limit of ${MAX_FILE_SIZE_MB}MB.`
+        });
+        setFile(null);
+        e.target.value = '';
+        return;
+      }
+
+      setFile(selectedFile);
       setUploadMsg(null);
     }
   };
@@ -139,6 +176,27 @@ export const Sidebar = ({
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) return;
+
+    // Double-check security checks on submit (extension and size check)
+    const filename = file.name.toLowerCase();
+    const allowed = ALLOWED_EXTENSIONS[scanType] || [];
+    const hasValidExtension = allowed.some(ext => filename.endsWith(ext));
+
+    if (!hasValidExtension) {
+      setUploadMsg({
+        type: 'error',
+        text: `Invalid file extension. Expected one of: ${allowed.join(', ')}`
+      });
+      return;
+    }
+
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setUploadMsg({
+        type: 'error',
+        text: `File exceeds maximum size limit of ${MAX_FILE_SIZE_MB}MB.`
+      });
+      return;
+    }
 
     setUploading(true);
     setUploadMsg(null);
@@ -152,6 +210,22 @@ export const Sidebar = ({
       setUploading(false);
     }
   };
+
+  // Automatically validate and clear file if scanType changes to an incompatible type
+  useEffect(() => {
+    if (file) {
+      const filename = file.name.toLowerCase();
+      const allowed = ALLOWED_EXTENSIONS[scanType] || [];
+      const hasValidExtension = allowed.some(ext => filename.endsWith(ext));
+      if (!hasValidExtension) {
+        setFile(null);
+        setUploadMsg({
+          type: 'error',
+          text: `Cleared file because extension is invalid for the selected scan engine. Expected one of: ${allowed.join(', ')}`
+        });
+      }
+    }
+  }, [scanType, file]);
 
   // Find node label by id
   const getNodeLabel = (id: string | null) => {

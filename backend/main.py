@@ -8,6 +8,7 @@ import uuid
 import re
 import asyncio
 import nmap
+import os
 
 from backend.db import store
 from backend import parsers
@@ -182,17 +183,75 @@ def get_graph(
         "path_found": len(highlighted_edges) > 0 if start and target else False
     }
 
+ALLOWED_SCAN_EXTENSIONS = {
+    "nmap": {".xml"},
+    "nessus": {".nessus", ".xml"},
+    "burp": {".xml"},
+    "semgrep": {".sarif", ".json"},
+    "bloodhound": {".json"},
+    "openapi": {".json", ".yaml", ".yml"}
+}
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
+
 @app.post("/api/upload")
 async def upload_file(
     scan_type: str = Form(...),
     file: UploadFile = File(...)
 ):
+    if scan_type not in ALLOWED_SCAN_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported scan type: '{scan_type}'. Allowed types: {list(ALLOWED_SCAN_EXTENSIONS.keys())}"
+        )
+
+    # Normalize filename to protect against path traversal
+    filename = os.path.basename(file.filename or "")
+    _, ext = os.path.splitext(filename.lower())
+    if ext not in ALLOWED_SCAN_EXTENSIONS[scan_type]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid file extension '{ext}' for scan type '{scan_type}'. Allowed extensions: {list(ALLOWED_SCAN_EXTENSIONS[scan_type])}"
+        )
+
+    # Enforce file size check using file.size before reading content
+    if file.size and file.size > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File exceeds maximum allowed size of 10MB (size: {file.size} bytes)."
+        )
+
     try:
         contents = await file.read()
-        content_str = contents.decode("utf-8")
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read file: {e}")
         
+        # Double check size after reading in case file.size was missing or faked
+        if len(contents) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=400,
+                detail="File content size exceeds the maximum allowed limit of 10MB."
+            )
+
+        try:
+            content_str = contents.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(status_code=400, detail="Failed to decode file. Only UTF-8 encoded text files are supported.")
+
+        if "\x00" in content_str:
+            raise HTTPException(status_code=400, detail="Malicious input detected: Binary data/null bytes are not permitted.")
+
+        # XML Security validation (Billion Laughs / custom entities / XXE protection)
+        if ext in {".xml", ".nessus"}:
+            if "<!entity" in content_str.lower():
+                logger.warning(f"Blocked potential XML entity expansion / XXE attempt. Scan type: {scan_type}")
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid XML: Custom ENTITY declarations are not permitted for security reasons."
+                )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to read file: {str(e)}")
+
     try:
         if scan_type == "nmap":
             num_hosts = await ingest_nmap_xml_data(content_str)
@@ -335,6 +394,9 @@ async def upload_file(
         else:
             raise HTTPException(status_code=400, detail=f"Unsupported scan type: {scan_type}")
             
+    except ValueError as ve:
+        logger.warning(f"Validation/Parsing error during ingestion: {ve}")
+        raise HTTPException(status_code=400, detail=f"Invalid file format: {str(ve)}")
     except Exception as e:
         logger.error(f"Failed to ingest file: {e}")
         raise HTTPException(status_code=500, detail=f"Ingestion Error: {str(e)}")

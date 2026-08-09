@@ -107,8 +107,37 @@ export const CustomSecurityNode = memo(({ id, data }: CustomNodeProps) => {
       </div>
 
       {/* Contextual Info */}
-      {(data.owasp_id || data.cve_id || data.path || data.attck_tactic_id || data.shadow_api || data.zombie_api || data.openapi_declared || data.auth_required) && (
+      {(data.owasp_id || data.cve_id || data.path || data.attck_tactic_id || data.shadow_api || data.zombie_api || data.openapi_declared || data.auth_required || data.epss_score || data.cisa_kev || data.confidence) && (
         <div className="mt-2.5 pt-2 border-t border-slate-800/50 flex flex-wrap gap-1.5">
+          {data.cisa_kev && (
+            <span className="text-[9px] bg-red-900/80 border border-red-600/50 text-red-200 px-2 py-0.5 rounded font-mono font-bold uppercase animate-pulse" title="CISA Known Exploited Vulnerability — actively exploited in the wild.">
+              🔴 CISA KEV
+            </span>
+          )}
+          {data.epss_score !== undefined && data.epss_score !== null && (
+            <span
+              className={`text-[9px] px-2 py-0.5 rounded font-mono font-bold border ${
+                data.epss_score > 0.5 ? 'bg-red-950/60 border-red-700/40 text-red-300'
+                  : data.epss_score > 0.1 ? 'bg-orange-950/60 border-orange-700/40 text-orange-300'
+                  : 'bg-slate-900/60 border-slate-700/40 text-slate-400'
+              }`}
+              title={`EPSS Score: ${(data.epss_score * 100).toFixed(1)}% probability of exploitation in the next 30 days.`}
+            >
+              EPSS {(data.epss_score * 100).toFixed(1)}%
+            </span>
+          )}
+          {data.confidence !== undefined && data.confidence < 1.0 && (
+            <span
+              className={`text-[9px] px-2 py-0.5 rounded font-mono font-semibold border ${
+                data.confidence >= 0.8 ? 'bg-emerald-950/40 border-emerald-800/40 text-emerald-400'
+                  : data.confidence >= 0.5 ? 'bg-yellow-950/40 border-yellow-800/40 text-yellow-400'
+                  : 'bg-slate-900/40 border-slate-700/40 text-slate-500'
+              }`}
+              title={`Link confidence: ${(data.confidence * 100).toFixed(0)}%. ${data.evidence || ''}`}
+            >
+              🔗 {(data.confidence * 100).toFixed(0)}%
+            </span>
+          )}
           {data.shadow_api && (
             <span className="text-[9px] bg-amber-950/80 border border-amber-500/50 text-amber-300 px-2 py-0.5 rounded font-mono font-bold uppercase" title="Undocumented endpoint active in scan results.">
               ⚠️ SHADOW API
@@ -139,7 +168,7 @@ export const CustomSecurityNode = memo(({ id, data }: CustomNodeProps) => {
               {data.cve_id}
             </span>
           )}
-          {data.attck_tactic_id && (
+          {data.attck_tactic_id && data.attck_tactic_id !== 'UNMAPPED' && (
             <span
               className="text-[9px] bg-purple-950/50 border border-purple-900/50 text-purple-300 px-2 py-0.5 rounded font-mono"
               title={data.attck_tactic_name ? `${data.attck_tactic_name} (${data.attck_tactic_phase || ''})` : data.attck_tactic_id}

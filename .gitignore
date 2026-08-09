@@ -242,3 +242,6 @@ Pipfile.lock
 .env
 .env.*
 !.env.example
+# Secret key
+.optimus_secret
+backend/.optimus_secret

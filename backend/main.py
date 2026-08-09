@@ -1,6 +1,7 @@
-from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.security import OAuth2PasswordRequestForm
 from typing import List, Optional
 from pydantic import BaseModel
 import logging
@@ -13,21 +14,38 @@ import os
 from backend.db import store
 from backend import parsers
 from backend.enrichment import enrich_cve
+from backend.config import ALLOWED_ORIGINS
+from backend.centrality import compute_betweenness_centrality, rank_remediation_targets
+from backend.auth import (
+    create_access_token, get_current_user,
+    require_role, User, user_store
+)
+from backend.bas.framework import scheduler as bas_scheduler
+from backend.bas.validators.port_check import PortReachabilityValidator
+from backend.bas.validators.header_check import SecurityHeaderValidator
+from backend.workspaces import workspace_store
+from backend.reports import generate_html_report, generate_csv_export, generate_jira_tickets
 
 # Configure Logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("optimus.api")
 
-app = FastAPI(title="OPTIMUS API", version="1.0.0")
+app = FastAPI(title="OPTIMUS API", version="2.0.0")
 
-# Enable CORS for frontend integration
+# Enable CORS — locked to config-based allowlist
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # In production, lock this down to frontend origin
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Register BAS validators on startup
+@app.on_event("startup")
+def startup_register_validators():
+    bas_scheduler.register_validator(PortReachabilityValidator())
+    bas_scheduler.register_validator(SecurityHeaderValidator())
 
 class RemediationRequest(BaseModel):
     excluded_nodes: List[str] = []
@@ -780,6 +798,297 @@ def check_jwt(req: JwtCheckRequest):
         "findings": findings
     }
 
+
+# ─────────────────────────────────────────────
+# NEW Feature Routes
+# ─────────────────────────────────────────────
+
+# ── Auth Routes (Feature #3) ──
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class RegisterRequest(BaseModel):
+    username: str
+    password: str
+    role: str = "viewer"
+
+@app.post("/api/auth/login")
+async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
+    # Accept both JSON body and form data
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        body = await request.json()
+        username = body.get("username", "")
+        password = body.get("password", "")
+    else:
+        username = form_data.username
+        password = form_data.password
+
+    user = user_store.authenticate(username, password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token, expires_in = create_access_token(user)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": expires_in,
+        "user": {"username": user.username, "role": user.role},
+    }
+
+@app.post("/api/auth/register")
+async def register(req: RegisterRequest, current_user: User = Depends(require_role("admin"))):
+    try:
+        user = user_store.create_user(req.username, req.password, req.role)
+        return {"message": f"User '{user.username}' created with role '{user.role}'"}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.get("/api/auth/me")
+async def get_me(current_user: User = Depends(get_current_user)):
+    return {"username": current_user.username, "role": current_user.role}
+
+
+# ── Graph Search (Feature #9) ──
+
+class SearchRequest(BaseModel):
+    query: str
+    domain: Optional[str] = None
+    severity: Optional[str] = None
+
+@app.post("/api/graph/search")
+async def search_graph(req: SearchRequest):
+    results = store.search_nodes(req.query, req.domain, req.severity)
+    return {"results": results, "count": len(results)}
+
+
+# ── Risk-Weighted Path (Feature #1) ──
+
+class WeightedPathRequest(BaseModel):
+    start_node: str
+    target_node: str
+    excluded_nodes: List[str] = []
+    excluded_edges: List[str] = []
+
+@app.post("/api/graph/path/weighted")
+async def find_weighted_path(req: WeightedPathRequest):
+    result = store.find_cheapest_path_full(
+        req.start_node, req.target_node,
+        set(req.excluded_nodes), set(req.excluded_edges),
+    )
+    return {
+        "total_cost": result.total_cost,
+        "path_nodes": result.nodes,
+        "path_edges": result.edges,
+        "reachable": len(result.nodes) > 0,
+    }
+
+
+# ── Betweenness Centrality (Feature #4) ──
+
+@app.get("/api/graph/centrality")
+async def get_centrality():
+    nodes_list, edges_list = store.get_nodes_and_edges()
+    centrality = compute_betweenness_centrality(nodes_list, edges_list)
+    ranked = rank_remediation_targets(centrality, store.mem_nodes)
+    return {"centrality": centrality, "remediation_ranking": ranked[:20]}
+
+
+# ── Scan History (Feature #7) ──
+
+@app.get("/api/scan/history")
+async def scan_history():
+    return {"sessions": store.get_scan_history()}
+
+
+# ── Read-Only Cypher Query (Feature #6 / Power Users) ──
+
+class CypherRequest(BaseModel):
+    query: str
+
+@app.post("/api/cypher")
+async def execute_cypher(req: CypherRequest, current_user: User = Depends(require_role("analyst"))):
+    try:
+        results = store.execute_readonly_cypher(req.query)
+        return {"results": results, "count": len(results)}
+    except (RuntimeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# ── BAS Validation (Feature #6) ──
+
+class BASValidateRequest(BaseModel):
+    path_id: str
+    start_node: str
+    target_node: str
+    validator_names: Optional[List[str]] = None
+
+@app.post("/api/bas/validate")
+async def trigger_bas_validation(
+    req: BASValidateRequest,
+    current_user: User = Depends(require_role("analyst")),
+):
+    # Find the path edges for validation
+    path_edges_ids = store.find_shortest_path(req.start_node, req.target_node)
+    path_edges = [
+        store.mem_edges[eid] for eid in path_edges_ids
+        if eid in store.mem_edges
+    ]
+
+    if not path_edges:
+        raise HTTPException(status_code=404, detail="No path found between the specified nodes.")
+
+    group = await bas_scheduler.schedule_validation(
+        path_id=req.path_id,
+        path_edges=path_edges,
+        mem_nodes=store.mem_nodes,
+        validator_names=req.validator_names,
+    )
+
+    return {
+        "task_group_id": group.id,
+        "status": group.status.value,
+        "tasks_queued": len(group.tasks),
+    }
+
+@app.get("/api/bas/status/{group_id}")
+async def get_bas_status(group_id: str):
+    group = bas_scheduler.get_task_group(group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="Task group not found.")
+    return group.summary
+
+@app.get("/api/bas/validators")
+async def list_bas_validators():
+    return {"validators": bas_scheduler.list_validators()}
+
+
+# ── Workspaces (Feature #8) ──
+
+class CreateWorkspaceRequest(BaseModel):
+    name: str
+    description: str = ""
+
+class CreateFindingRequest(BaseModel):
+    title: str
+    description: str
+    severity: str = "MEDIUM"
+    node_ids: List[str] = []
+    edge_ids: List[str] = []
+    evidence_notes: str = ""
+
+@app.post("/api/workspaces")
+async def create_workspace(
+    req: CreateWorkspaceRequest,
+    current_user: User = Depends(get_current_user),
+):
+    ws = workspace_store.create_workspace(req.name, req.description, current_user.username)
+    return ws.to_dict()
+
+@app.get("/api/workspaces")
+async def list_workspaces(current_user: User = Depends(get_current_user)):
+    workspaces = workspace_store.list_workspaces(current_user.username)
+    return {"workspaces": [ws.to_dict() for ws in workspaces]}
+
+@app.post("/api/workspaces/{workspace_id}/findings")
+async def create_finding(
+    workspace_id: str,
+    req: CreateFindingRequest,
+    current_user: User = Depends(get_current_user),
+):
+    if not workspace_store.user_has_access(workspace_id, current_user.username, "editor"):
+        raise HTTPException(status_code=403, detail="Insufficient workspace permissions")
+
+    finding = workspace_store.create_finding(
+        workspace_id=workspace_id,
+        title=req.title,
+        description=req.description,
+        severity=req.severity,
+        node_ids=req.node_ids,
+        edge_ids=req.edge_ids,
+        evidence_notes=req.evidence_notes,
+        created_by=current_user.username,
+    )
+    if not finding:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    return finding.to_dict()
+
+@app.get("/api/workspaces/{workspace_id}/findings")
+async def list_findings(
+    workspace_id: str,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+):
+    if not workspace_store.user_has_access(workspace_id, current_user.username):
+        raise HTTPException(status_code=403, detail="Insufficient workspace permissions")
+
+    findings = workspace_store.list_findings(workspace_id, status, severity)
+    return {"findings": [f.to_dict() for f in findings]}
+
+
+# ── Reports (Feature #8) ──
+
+@app.get("/api/reports/html/{workspace_id}")
+async def generate_report_html(
+    workspace_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    ws = workspace_store.get_workspace(workspace_id)
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+    findings = [f.to_dict() for f in ws.findings.values()]
+    nodes_list, edges_list = store.get_nodes_and_edges()
+    domains = list(set(n["properties"].get("domain", "NETWORK") for n in nodes_list))
+
+    html = generate_html_report(
+        workspace_name=ws.name,
+        findings=findings,
+        paths=[],
+        graph_summary={
+            "node_count": len(nodes_list),
+            "edge_count": len(edges_list),
+            "domains": domains,
+            "scan_count": len(store.get_scan_history()),
+        },
+        generated_by=current_user.username,
+    )
+    return HTMLResponse(content=html)
+
+@app.get("/api/reports/csv/{workspace_id}")
+async def generate_report_csv(
+    workspace_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    ws = workspace_store.get_workspace(workspace_id)
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+    findings = [f.to_dict() for f in ws.findings.values()]
+    csv_data = generate_csv_export(findings)
+    return JSONResponse(
+        content={"csv": csv_data, "count": len(findings)},
+        headers={"Content-Type": "application/json"},
+    )
+
+@app.get("/api/reports/jira/{workspace_id}")
+async def generate_report_jira(
+    workspace_id: str,
+    project_key: str = "SEC",
+    current_user: User = Depends(get_current_user),
+):
+    ws = workspace_store.get_workspace(workspace_id)
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+    findings = [f.to_dict() for f in ws.findings.values()]
+    tickets = generate_jira_tickets(findings, project_key)
+    return {"tickets": tickets, "count": len(tickets)}
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("backend.main:app", host="0.0.0.0", port=8000, reload=True)
+    from backend.config import HOST, PORT
+    uvicorn.run("backend.main:app", host=HOST, port=PORT, reload=True)

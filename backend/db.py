@@ -2,8 +2,10 @@ import logging
 import uuid
 import re
 from collections import deque
+from datetime import datetime, timezone
 from neo4j import GraphDatabase
 from backend.config import NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD
+from backend.path_cost import find_cheapest_path, find_cheapest_paths_multi_target, PathResult
 
 logger = logging.getLogger("optimus.db")
 
@@ -16,6 +18,10 @@ class GraphStore:
         # In-memory database fallback
         self.mem_nodes: dict[str, dict] = {}
         self.mem_edges: dict[str, dict] = {}
+
+        # Scan session tracking (Feature #7: Temporal Tracking)
+        self.scan_sessions: list[dict] = []
+        self.current_scan_id: str | None = None
 
         self.try_connect_neo4j()
 
@@ -47,7 +53,56 @@ class GraphStore:
         self.try_connect_neo4j()
         return self.use_neo4j
 
-    def clear(self):
+    def create_scan_session(self, scan_type: str = "manual", source: str = "") -> str:
+        """Creates a new scan session and returns its ID."""
+        scan_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        session_data = {
+            "id": scan_id,
+            "scan_type": scan_type,
+            "source": source,
+            "started_at": now,
+            "completed_at": None,
+            "node_count": 0,
+            "edge_count": 0,
+        }
+        self.scan_sessions.append(session_data)
+        self.current_scan_id = scan_id
+        logger.info(f"Created scan session: {scan_id} (type={scan_type})")
+        return scan_id
+
+    def complete_scan_session(self, scan_id: str):
+        """Marks a scan session as completed."""
+        for session in self.scan_sessions:
+            if session["id"] == scan_id:
+                session["completed_at"] = datetime.now(timezone.utc).isoformat()
+                session["node_count"] = len(self.mem_nodes)
+                session["edge_count"] = len(self.mem_edges)
+                break
+        self.current_scan_id = None
+
+    def get_scan_history(self) -> list[dict]:
+        """Returns all scan sessions."""
+        return list(self.scan_sessions)
+
+    def clear(self, scan_id: str | None = None):
+        if scan_id:
+            # Clear only nodes/edges from a specific scan
+            to_remove_nodes = [
+                nid for nid, n in self.mem_nodes.items()
+                if n["properties"].get("scan_id") == scan_id
+            ]
+            to_remove_edges = [
+                eid for eid, e in self.mem_edges.items()
+                if e["properties"].get("scan_id") == scan_id
+            ]
+            for nid in to_remove_nodes:
+                del self.mem_nodes[nid]
+            for eid in to_remove_edges:
+                del self.mem_edges[eid]
+            logger.info(f"Cleared scan {scan_id}: {len(to_remove_nodes)} nodes, {len(to_remove_edges)} edges")
+            return
+
         if self.use_neo4j:
             try:
                 with self.driver.session() as session:
@@ -57,6 +112,7 @@ class GraphStore:
 
         self.mem_nodes = {}
         self.mem_edges = {}
+        self.scan_sessions = []
 
     def add_node(self, node_id: str, label: str, properties: dict) -> str:
         if not node_id:
@@ -66,6 +122,13 @@ class GraphStore:
         properties.setdefault("label", node_id)
         properties.setdefault("domain", "NETWORK")
         properties.setdefault("severity", "LOW")
+        properties.setdefault("criticality", "LOW")
+
+        now = datetime.now(timezone.utc).isoformat()
+        if self.current_scan_id:
+            properties["scan_id"] = self.current_scan_id
+        properties.setdefault("first_seen", now)
+        properties["last_seen"] = now
 
         # Deduplicate Endpoint nodes by path and method
         if label == "Endpoint" and "path" in properties:
@@ -116,13 +179,28 @@ class GraphStore:
 
         edge_id = f"{from_id}->{to_id}:{rel_type}"
 
-        self.mem_edges[edge_id] = {
-            "id": edge_id,
-            "source": from_id,
-            "target": to_id,
-            "type": rel_type,
-            "properties": properties
-        }
+        now = datetime.now(timezone.utc).isoformat()
+        if self.current_scan_id:
+            properties["scan_id"] = self.current_scan_id
+        properties.setdefault("first_seen", now)
+        properties["last_seen"] = now
+        properties.setdefault("confidence", 1.0)
+        properties.setdefault("evidence", "Direct scanner finding")
+
+        # Append-only: if edge exists, update last_seen and merge properties
+        if edge_id in self.mem_edges:
+            existing = self.mem_edges[edge_id]["properties"]
+            properties["first_seen"] = existing.get("first_seen", now)
+            existing.update(properties)
+            self.mem_edges[edge_id]["properties"] = existing
+        else:
+            self.mem_edges[edge_id] = {
+                "id": edge_id,
+                "source": from_id,
+                "target": to_id,
+                "type": rel_type,
+                "properties": properties
+            }
 
         if self.use_neo4j:
             try:
@@ -203,17 +281,21 @@ class GraphStore:
 
                     edge_id = f"{src}->{tgt}:{rel}"
                     if edge_id not in self.mem_edges:
-                        # Temporarily allow adding edges even if nodes aren't in mem_nodes
-                        # (they should be at this point)
+                        confidence = 0.95 if _IP_PATTERN.fullmatch(candidate) else 0.85
+                        match_type = "Exact IPv4 match" if _IP_PATTERN.fullmatch(candidate) else "FQDN hostname match"
                         self.mem_edges[edge_id] = {
                             "id": edge_id,
                             "source": src,
                             "target": tgt,
                             "type": rel,
-                            "properties": {"auto_linked": True}
+                            "properties": {
+                                "auto_linked": True,
+                                "confidence": confidence,
+                                "evidence": f"{match_type}: {candidate} found in both nodes",
+                            }
                         }
                         new_edges += 1
-                        logger.info(f"Auto-linked: {src} -[{rel}]-> {tgt} (matched IP: {candidate})")
+                        logger.info(f"Auto-linked: {src} -[{rel}]-> {tgt} (matched: {candidate}, confidence: {confidence})")
 
                         if self.use_neo4j:
                             try:
@@ -227,19 +309,18 @@ class GraphStore:
                             except Exception as e:
                                 logger.error(f"Neo4j auto-link failed: {e}")
 
-        # 1. Authorization Boundary Mapping
-        auth_node_id = None
+        # 1. Authorization Boundary Mapping (supports multiple auth endpoints)
+        auth_node_ids = []
         for node_id, node in self.mem_nodes.items():
             if node["label"] == "Endpoint":
                 path = node["properties"].get("path", "").lower()
                 label_lower = node["properties"].get("label", "").lower()
                 if "auth" in path or "login" in path or "auth" in label_lower or "login" in label_lower:
-                    auth_node_id = node_id
-                    break
+                    auth_node_ids.append(node_id)
 
-        if auth_node_id:
+        for auth_node_id in auth_node_ids:
             for node_id, node in self.mem_nodes.items():
-                if node["label"] == "Endpoint" and node_id != auth_node_id:
+                if node["label"] == "Endpoint" and node_id not in auth_node_ids:
                     if node["properties"].get("auth_required", False):
                         rel = "GRANTS_ACCESS_TO"
                         edge_id = f"{auth_node_id}->{node_id}:{rel}"
@@ -249,17 +330,21 @@ class GraphStore:
                                 "source": auth_node_id,
                                 "target": node_id,
                                 "type": rel,
-                                "properties": {"auto_linked": True}
+                                "properties": {
+                                    "auto_linked": True,
+                                    "confidence": 0.7,
+                                    "evidence": f"OpenAPI auth_required flag + auth endpoint path pattern match on {auth_node_id}",
+                                }
                             }
                             new_edges += 1
-                            logger.info(f"Auto-linked auth path: {auth_node_id} -[{rel}]-> {node_id}")
+                            logger.info(f"Auto-linked auth path: {auth_node_id} -[{rel}]-> {node_id} (confidence: 0.7)")
                             
                             if self.use_neo4j:
                                 try:
                                     query = (
                                         f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}) "
                                         f"MERGE (a)-[r:{rel}]->(b) "
-                                        "SET r.auto_linked = true"
+                                        "SET r.auto_linked = true, r.confidence = 0.7"
                                     )
                                     with self.driver.session() as session:
                                         session.run(query, from_id=auth_node_id, to_id=node_id)
@@ -293,10 +378,14 @@ class GraphStore:
                                 "source": ep_id,
                                 "target": asset_id,
                                 "type": rel,
-                                "properties": {"auto_linked": True}
+                                "properties": {
+                                    "auto_linked": True,
+                                    "confidence": 0.4,
+                                    "evidence": f"Keyword heuristic: '{kw}' found in both labels/descriptions",
+                                }
                             }
                             new_edges += 1
-                            logger.info(f"Auto-linked web to cloud: {ep_id} -[{rel}]-> {asset_id} (keyword: {kw})")
+                            logger.info(f"Auto-linked web to cloud: {ep_id} -[{rel}]-> {asset_id} (keyword: {kw}, confidence: 0.4)")
                             
                             if self.use_neo4j:
                                 try:
@@ -518,6 +607,7 @@ class GraphStore:
     # ─────────────────────────────────────────────
 
     def find_shortest_path(self, start_id: str, target_id: str, excluded_nodes=None, excluded_edges=None) -> list:
+        """Risk-weighted cheapest path (Dijkstra). Returns edge IDs list for API compatibility."""
         if excluded_nodes is None:
             excluded_nodes = set()
         else:
@@ -528,46 +618,92 @@ class GraphStore:
         else:
             excluded_edges = set(excluded_edges)
 
-        if start_id in excluded_nodes or target_id in excluded_nodes:
-            return []
+        result = find_cheapest_path(
+            self.mem_nodes, self.mem_edges,
+            start_id, target_id,
+            excluded_nodes, excluded_edges,
+        )
+        return result.edges
 
-        nodes_list, edges_list = self.get_nodes_and_edges(excluded_nodes, excluded_edges)
+    def find_cheapest_path_full(self, start_id: str, target_id: str, excluded_nodes=None, excluded_edges=None) -> PathResult:
+        """Returns the full PathResult with cost and node sequence."""
+        if excluded_nodes is None:
+            excluded_nodes = set()
+        else:
+            excluded_nodes = set(excluded_nodes)
+        if excluded_edges is None:
+            excluded_edges = set()
+        else:
+            excluded_edges = set(excluded_edges)
 
-        adj: dict[str, list] = {}
-        for n in nodes_list:
-            adj[n["id"]] = []
+        return find_cheapest_path(
+            self.mem_nodes, self.mem_edges,
+            start_id, target_id,
+            excluded_nodes, excluded_edges,
+        )
 
-        for edge in edges_list:
-            src = edge["source"]
-            tgt = edge["target"]
-            if src in adj and tgt in adj:
-                adj[src].append((tgt, edge["id"]))
+    def find_all_paths(self, start_ids: list[str], target_ids: list[str],
+                       excluded_nodes=None, excluded_edges=None, max_paths=10) -> list[PathResult]:
+        """Multi-source, multi-target cheapest paths."""
+        ex_n = set(excluded_nodes) if excluded_nodes else set()
+        ex_e = set(excluded_edges) if excluded_edges else set()
+        return find_cheapest_paths_multi_target(
+            self.mem_nodes, self.mem_edges,
+            start_ids, target_ids, ex_n, ex_e, max_paths,
+        )
 
-        queue = deque([[start_id]])
-        visited = {start_id}
-        edge_parent: dict[str, tuple] = {}
+    def execute_readonly_cypher(self, query: str) -> list[dict]:
+        """Executes a read-only Cypher query against Neo4j. Raises on write queries."""
+        if not self.use_neo4j or not self.driver:
+            raise RuntimeError("Neo4j is not connected. Cypher queries require an active Neo4j backend.")
 
-        while queue:
-            path = queue.popleft()
-            node = path[-1]
+        # Reject write operations
+        write_keywords = ["CREATE", "DELETE", "SET", "MERGE", "REMOVE", "DROP", "DETACH"]
+        query_upper = query.upper().strip()
+        for kw in write_keywords:
+            if kw in query_upper:
+                raise ValueError(f"Write operations are not allowed. Query contains '{kw}'.")
 
-            if node == target_id:
-                curr = target_id
-                edges_in_path = []
-                while curr in edge_parent:
-                    parent, e_id = edge_parent[curr]
-                    edges_in_path.append(e_id)
-                    curr = parent
-                edges_in_path.reverse()
-                return edges_in_path
+        try:
+            with self.driver.session() as session:
+                result = session.run(query)
+                records = []
+                for record in result:
+                    records.append(dict(record))
+                return records
+        except Exception as e:
+            raise RuntimeError(f"Cypher query failed: {e}")
 
-            for neighbor, edge_id in adj.get(node, []):
-                if neighbor not in visited:
-                    visited.add(neighbor)
-                    edge_parent[neighbor] = (node, edge_id)
-                    queue.append(path + [neighbor])
+    def search_nodes(self, query: str, domain: str | None = None,
+                     severity: str | None = None) -> list[dict]:
+        """Full-text search across node labels, descriptions, CVE IDs."""
+        query_lower = query.lower()
+        results = []
+        for node_id, node in self.mem_nodes.items():
+            props = node["properties"]
+            if domain and props.get("domain") != domain:
+                continue
+            if severity and props.get("severity") != severity:
+                continue
 
-        return []
+            # Search across multiple fields
+            search_text = " ".join([
+                str(props.get("label", "")),
+                str(props.get("description", "")),
+                str(props.get("cve_id", "")),
+                str(props.get("owasp_id", "")),
+                str(props.get("path", "")),
+            ]).lower()
+
+            if query_lower in search_text:
+                results.append({
+                    "id": node_id,
+                    "label": props.get("label", node_id),
+                    "domain": props.get("domain", "NETWORK"),
+                    "severity": props.get("severity", "LOW"),
+                })
+
+        return results[:50]  # Cap results
 
     # ─────────────────────────────────────────────
     # Mock Data Seeding
@@ -683,6 +819,7 @@ class GraphStore:
             "label": "api-invoice-reader",
             "domain": "INFRA",
             "severity": "HIGH",
+            "criticality": "HIGH",
             "arn": "arn:aws:iam::123456789012:role/api-invoice-reader",
             "description": "IAM Role attached to the invoice microservice container",
             "attck_tactic_id": "T1078",
@@ -693,6 +830,7 @@ class GraphStore:
             "label": "S3: customer-invoices",
             "domain": "INFRA",
             "severity": "CRITICAL",
+            "criticality": "CROWN_JEWEL",
             "arn": "arn:aws:s3:::customer-invoices",
             "description": "Private bucket storing customer sensitive invoice PDFs",
             "attck_tactic_id": "T1530",
@@ -703,6 +841,7 @@ class GraphStore:
             "label": "Domain Controller (DC1)",
             "domain": "INFRA",
             "severity": "CRITICAL",
+            "criticality": "CROWN_JEWEL",
             "description": "Corporate Active Directory Domain Controller (10.10.20.5)",
             "attck_tactic_id": "T1484",
             "attck_tactic_name": "Domain Policy Modification",

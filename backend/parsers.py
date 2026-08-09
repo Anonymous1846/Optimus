@@ -1,66 +1,47 @@
 import xml.etree.ElementTree as ET
 import json
 import logging
+from pathlib import Path
 
 logger = logging.getLogger("optimus.parsers")
 
 # ─────────────────────────────────────────────
-# MITRE ATT&CK Mapping Tables
+# MITRE ATT&CK Mapping Tables (loaded from JSON data file)
 # ─────────────────────────────────────────────
 
-# Maps OWASP category IDs → primary ATT&CK Technique
-OWASP_TO_ATTCK: dict[str, dict] = {
-    # OWASP Web Top 10 (2021)
-    "OWASP-A01": {"tactic_id": "T1078",  "tactic_name": "Valid Accounts",                      "tactic_phase": "Initial Access"},
-    "OWASP-A02": {"tactic_id": "T1552",  "tactic_name": "Unsecured Credentials",               "tactic_phase": "Credential Access"},
-    "OWASP-A03": {"tactic_id": "T1190",  "tactic_name": "Exploit Public-Facing Application",  "tactic_phase": "Initial Access"},
-    "OWASP-A04": {"tactic_id": "T1548",  "tactic_name": "Abuse Elevation Control Mechanism",  "tactic_phase": "Privilege Escalation"},
-    "OWASP-A05": {"tactic_id": "T1548",  "tactic_name": "Abuse Elevation Control Mechanism",  "tactic_phase": "Privilege Escalation"},
-    "OWASP-A06": {"tactic_id": "T1195",  "tactic_name": "Supply Chain Compromise",             "tactic_phase": "Initial Access"},
-    "OWASP-A07": {"tactic_id": "T1110",  "tactic_name": "Brute Force",                         "tactic_phase": "Credential Access"},
-    "OWASP-A08": {"tactic_id": "T1059",  "tactic_name": "Command and Scripting Interpreter",  "tactic_phase": "Execution"},
-    "OWASP-A09": {"tactic_id": "T1562",  "tactic_name": "Impair Defenses",                     "tactic_phase": "Defense Evasion"},
-    "OWASP-A10": {"tactic_id": "T1090",  "tactic_name": "Proxy",                               "tactic_phase": "Command and Control"},
-    # OWASP API Top 10 (2023)
-    "OWASP-API-1":  {"tactic_id": "T1078",  "tactic_name": "Valid Accounts",                      "tactic_phase": "Initial Access"},
-    "OWASP-API-2":  {"tactic_id": "T1548",  "tactic_name": "Abuse Elevation Control Mechanism",  "tactic_phase": "Privilege Escalation"},
-    "OWASP-API-3":  {"tactic_id": "T1552",  "tactic_name": "Unsecured Credentials",               "tactic_phase": "Credential Access"},
-    "OWASP-API-4":  {"tactic_id": "T1498",  "tactic_name": "Network Denial of Service",           "tactic_phase": "Impact"},
-    "OWASP-API-5":  {"tactic_id": "T1548",  "tactic_name": "Abuse Elevation Control Mechanism",  "tactic_phase": "Privilege Escalation"},
-    "OWASP-API-6":  {"tactic_id": "T1190",  "tactic_name": "Exploit Public-Facing Application",  "tactic_phase": "Initial Access"},
-    "OWASP-API-7":  {"tactic_id": "T1190",  "tactic_name": "Exploit Public-Facing Application",  "tactic_phase": "Initial Access"},
-    "OWASP-API-8":  {"tactic_id": "T1059",  "tactic_name": "Command and Scripting Interpreter",  "tactic_phase": "Execution"},
-    "OWASP-API-9":  {"tactic_id": "T1562",  "tactic_name": "Impair Defenses",                     "tactic_phase": "Defense Evasion"},
-    "OWASP-API-10": {"tactic_id": "T1078",  "tactic_name": "Valid Accounts",                      "tactic_phase": "Initial Access"},
+_ATTCK_DATA_FILE = Path(__file__).parent / "data" / "attck_mappings.json"
+
+# Explicit UNMAPPED state for findings with no ATT&CK mapping
+UNMAPPED_TACTIC = {
+    "tactic_id": "UNMAPPED",
+    "tactic_name": "No ATT&CK Mapping",
+    "tactic_phase": "Unknown",
 }
 
-# Maps CWE IDs → ATT&CK Technique (fallback when no OWASP tag)
-CWE_TO_ATTCK: dict[str, dict] = {
-    "CWE-89":  {"tactic_id": "T1190",  "tactic_name": "Exploit Public-Facing Application",  "tactic_phase": "Initial Access"},
-    "CWE-79":  {"tactic_id": "T1059",  "tactic_name": "Command and Scripting Interpreter",  "tactic_phase": "Execution"},
-    "CWE-22":  {"tactic_id": "T1083",  "tactic_name": "File and Directory Discovery",       "tactic_phase": "Discovery"},
-    "CWE-78":  {"tactic_id": "T1059",  "tactic_name": "Command and Scripting Interpreter",  "tactic_phase": "Execution"},
-    "CWE-918": {"tactic_id": "T1090",  "tactic_name": "Proxy",                              "tactic_phase": "Command and Control"},
-    "CWE-611": {"tactic_id": "T1059",  "tactic_name": "Command and Scripting Interpreter",  "tactic_phase": "Execution"},
-    "CWE-200": {"tactic_id": "T1552",  "tactic_name": "Unsecured Credentials",              "tactic_phase": "Credential Access"},
-    "CWE-287": {"tactic_id": "T1110",  "tactic_name": "Brute Force",                        "tactic_phase": "Credential Access"},
-    "CWE-502": {"tactic_id": "T1059",  "tactic_name": "Command and Scripting Interpreter",  "tactic_phase": "Execution"},
-    "CWE-434": {"tactic_id": "T1105",  "tactic_name": "Ingress Tool Transfer",              "tactic_phase": "Command and Control"},
-}
 
-# Maps common network service names / CVE patterns → ATT&CK (for Nmap/Nessus nodes)
-SERVICE_TO_ATTCK: dict[str, dict] = {
-    "ssh":    {"tactic_id": "T1021.004", "tactic_name": "Remote Services: SSH",             "tactic_phase": "Lateral Movement"},
-    "ftp":    {"tactic_id": "T1021.002", "tactic_name": "Remote Services: SMB/FTP",         "tactic_phase": "Lateral Movement"},
-    "rdp":    {"tactic_id": "T1021.001", "tactic_name": "Remote Services: RDP",             "tactic_phase": "Lateral Movement"},
-    "smb":    {"tactic_id": "T1021.002", "tactic_name": "Remote Services: SMB",             "tactic_phase": "Lateral Movement"},
-    "http":   {"tactic_id": "T1190",     "tactic_name": "Exploit Public-Facing Application","tactic_phase": "Initial Access"},
-    "https":  {"tactic_id": "T1190",     "tactic_name": "Exploit Public-Facing Application","tactic_phase": "Initial Access"},
-    "mysql":  {"tactic_id": "T1190",     "tactic_name": "Exploit Public-Facing Application","tactic_phase": "Initial Access"},
-    "mssql":  {"tactic_id": "T1190",     "tactic_name": "Exploit Public-Facing Application","tactic_phase": "Initial Access"},
-    "ldap":   {"tactic_id": "T1087.002", "tactic_name": "Account Discovery: Domain Account","tactic_phase": "Discovery"},
-    "kerberos":{"tactic_id":"T1558.003", "tactic_name": "Steal or Forge Kerberos Tickets",  "tactic_phase": "Credential Access"},
-}
+def _load_attck_mappings() -> tuple[dict, dict, dict, dict]:
+    """Loads ATT&CK mapping tables from the JSON data file."""
+    try:
+        with open(_ATTCK_DATA_FILE, "r") as f:
+            data = json.load(f)
+        owasp = data.get("owasp_to_attck", {})
+        cwe = data.get("cwe_to_attck", {})
+        service = data.get("service_to_attck", {})
+        ad_edge = data.get("ad_edge_to_attck", {})
+        logger.info(
+            f"Loaded ATT&CK mappings: {len(owasp)} OWASP, {len(cwe)} CWE, "
+            f"{len(service)} service, {len(ad_edge)} AD edge mappings"
+        )
+        return owasp, cwe, service, ad_edge
+    except FileNotFoundError:
+        logger.warning(f"ATT&CK mappings file not found at {_ATTCK_DATA_FILE}, using empty tables")
+        return {}, {}, {}, {}
+    except Exception as e:
+        logger.error(f"Failed to load ATT&CK mappings: {e}")
+        return {}, {}, {}, {}
+
+
+OWASP_TO_ATTCK, CWE_TO_ATTCK, SERVICE_TO_ATTCK, AD_EDGE_TO_ATTCK = _load_attck_mappings()
 
 
 def resolve_attck_tactic(
@@ -70,7 +51,8 @@ def resolve_attck_tactic(
 ) -> dict:
     """
     Resolves the best ATT&CK tactic match from OWASP tag, CWE, or service name.
-    Returns a dict with tactic_id, tactic_name, tactic_phase (or empty dict if no match).
+    Returns a dict with tactic_id, tactic_name, tactic_phase.
+    Returns UNMAPPED_TACTIC if no mapping is found (never returns empty dict).
     """
     # Priority 1: OWASP tag (most specific for web/API vulns)
     if owasp_id:
@@ -92,7 +74,14 @@ def resolve_attck_tactic(
         if svc_key in SERVICE_TO_ATTCK:
             return SERVICE_TO_ATTCK[svc_key]
 
-    return {}
+    return dict(UNMAPPED_TACTIC)
+
+
+def resolve_ad_edge_tactic(edge_type: str) -> dict:
+    """Resolves ATT&CK tactic for an Active Directory relationship type."""
+    if edge_type in AD_EDGE_TO_ATTCK:
+        return AD_EDGE_TO_ATTCK[edge_type]
+    return dict(UNMAPPED_TACTIC)
 
 
 # ─────────────────────────────────────────────
@@ -332,34 +321,127 @@ def parse_semgrep_sarif(sarif_content: str):
 
 def parse_bloodhound_json(bh_content: str):
     """
-    Parses Active Directory / BloodHound style JSON relationships.
+    Parses BloodHound CE JSON v5 format with native edge types.
+    Supports: Users, Groups, Computers, Domains, GPOs, OUs, Containers.
+    Creates properly typed AD entities with native relationship types.
     """
     elements = []
+
+    # Supported BloodHound CE relationship types
+    NATIVE_EDGE_TYPES = {
+        "MemberOf", "AdminTo", "HasSession", "CanRDP", "CanPSRemote",
+        "ExecuteDCOM", "GenericAll", "GenericWrite", "WriteDacl", "WriteOwner",
+        "ForceChangePassword", "AddMember", "ReadLAPSPassword", "ReadGMSAPassword",
+        "DCSync", "GPLink", "AllowedToDelegate", "AllowedToAct", "HasSIDHistory",
+        "Contains", "Owns", "TrustedBy", "SQLAdmin",
+        "AZResetPassword", "AZGlobalAdmin", "AZPrivilegedRoleAdmin",
+    }
+
     try:
         data = json.loads(bh_content)
+
+        # Handle BloodHound CE v5 format: {"data": [...], "meta": {...}}
         if "data" in data and isinstance(data["data"], list):
             for entry in data["data"]:
-                properties = entry.get("Properties", {})
+                properties = entry.get("Properties", entry.get("properties", {}))
+                object_id = properties.get("objectid", properties.get("ObjectIdentifier", ""))
                 name = properties.get("name", properties.get("distinguishedname", "unknown"))
-                label = entry.get("label", "ADEntity")
-                members = entry.get("Members", [])
-                aces = entry.get("Aces", [])
-                
+                label = entry.get("label", entry.get("type", "ADEntity"))
+
+                # Map label to proper AD type
+                ad_type_map = {
+                    "User": "ADUser", "Group": "ADGroup", "Computer": "ADComputer",
+                    "Domain": "ADDomain", "GPO": "ADGPO", "OU": "ADOU",
+                    "Container": "ADContainer", "Base": "ADEntity",
+                }
+                node_type = ad_type_map.get(label, "ADEntity")
+
+                # Extract members (BloodHound v4/CE format)
+                members = entry.get("Members", entry.get("members", []))
+                parsed_members = []
+                for m in members:
+                    if isinstance(m, dict):
+                        parsed_members.append({
+                            "object_id": m.get("ObjectIdentifier", m.get("objectid", "")),
+                            "type": m.get("ObjectType", m.get("type", "Unknown")),
+                        })
+                    elif isinstance(m, str):
+                        parsed_members.append({"object_id": m, "type": "Unknown"})
+
+                # Extract ACEs with native types
+                aces = entry.get("Aces", entry.get("aces", []))
+                parsed_aces = []
+                for ace in aces:
+                    if isinstance(ace, dict):
+                        right_name = ace.get("RightName", ace.get("right", ""))
+                        principal_sid = ace.get("PrincipalSID", ace.get("principalSID", ""))
+                        principal_type = ace.get("PrincipalType", ace.get("principalType", ""))
+                        is_inherited = ace.get("IsInherited", ace.get("isInherited", False))
+
+                        # Map to native BloodHound edge type
+                        edge_type = right_name
+                        if edge_type not in NATIVE_EDGE_TYPES:
+                            edge_type = right_name  # Keep as-is for unknown types
+
+                        attck = resolve_ad_edge_tactic(edge_type)
+                        parsed_aces.append({
+                            "right_name": edge_type,
+                            "principal_sid": principal_sid,
+                            "principal_type": principal_type,
+                            "is_inherited": is_inherited,
+                            "is_ace_based": True,
+                            "attck_tactic_id": attck.get("tactic_id", "UNMAPPED"),
+                            "attck_tactic_name": attck.get("tactic_name", "No ATT&CK Mapping"),
+                            "attck_tactic_phase": attck.get("tactic_phase", "Unknown"),
+                        })
+
+                # Extract additional properties
+                enabled = properties.get("enabled", True)
+                admin_count = properties.get("admincount", False)
+                has_spn = properties.get("hasspn", False)
+                unconstrained = properties.get("unconstraineddelegation", False)
+                pwd_never_expires = properties.get("pwdneverexpires", False)
+                sensitive = properties.get("sensitive", False)
+                dontreqpreauth = properties.get("dontreqpreauth", False)
+
                 elements.append({
                     "name": name,
-                    "type": label,
-                    "members": members,
-                    "aces": aces
+                    "type": node_type,
+                    "object_id": object_id,
+                    "label": label,
+                    "members": parsed_members,
+                    "aces": parsed_aces,
+                    "properties": {
+                        "enabled": enabled,
+                        "admin_count": admin_count,
+                        "has_spn": has_spn,
+                        "unconstrained_delegation": unconstrained,
+                        "pwd_never_expires": pwd_never_expires,
+                        "sensitive": sensitive,
+                        "dont_req_preauth": dontreqpreauth,
+                    }
                 })
-        else:
-            if isinstance(data, list):
-                elements = data
-            elif isinstance(data, dict):
-                elements = [data]
+
+        # Handle flat array format
+        elif isinstance(data, list):
+            for entry in data:
+                if isinstance(entry, dict):
+                    name = entry.get("name", entry.get("Name", "unknown"))
+                    elements.append({
+                        "name": name,
+                        "type": entry.get("type", entry.get("label", "ADEntity")),
+                        "object_id": entry.get("objectid", entry.get("ObjectIdentifier", "")),
+                        "members": entry.get("Members", entry.get("members", [])),
+                        "aces": entry.get("Aces", entry.get("aces", [])),
+                        "properties": {},
+                    })
+        elif isinstance(data, dict):
+            elements = [data]
+
     except Exception as e:
         logger.error(f"Failed to parse BloodHound JSON: {e}")
         raise ValueError(f"Invalid BloodHound JSON format: {e}")
-        
+
     return elements
 
 

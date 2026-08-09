@@ -1,6 +1,7 @@
-from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException, Depends
+from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.security import OAuth2PasswordRequestForm
 from typing import List, Optional
 from pydantic import BaseModel
 import logging
@@ -814,8 +815,18 @@ class RegisterRequest(BaseModel):
     role: str = "viewer"
 
 @app.post("/api/auth/login")
-async def login(req: LoginRequest):
-    user = user_store.authenticate(req.username, req.password)
+async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
+    # Accept both JSON body and form data
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        body = await request.json()
+        username = body.get("username", "")
+        password = body.get("password", "")
+    else:
+        username = form_data.username
+        password = form_data.password
+
+    user = user_store.authenticate(username, password)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid username or password")
     token, expires_in = create_access_token(user)
